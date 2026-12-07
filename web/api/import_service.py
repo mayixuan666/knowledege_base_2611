@@ -3,10 +3,17 @@
 """
 import os
 import shutil
+import sys
 import uuid
 from datetime import datetime
 from pathlib import Path
 from typing import List, Dict, Any
+
+# 直接用 `python web/api/import_service.py` 单独调试时，Python 不会自动把项目根目录加入
+# sys.path，导致下面的 `from config...`/`from processor...` 绝对导入失败，这里显式补上。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
 
 from starlette.responses import FileResponse
 
@@ -21,26 +28,16 @@ from starlette.middleware.cors import CORSMiddleware
 from utils.minio_utils import get_minio_client
 from utils.task_utils import add_running_task, add_done_task, update_task_status, get_task_status, get_done_task_list, \
     get_running_task_list
+from fastapi import APIRouter
 
-# 1. 创建应用
-# 标题和描述会在Swagger文档中展示
-app = FastAPI(
-    title="掌柜智库-导入API",
-    description="此文档是掌柜智库导入流程的API接口说明"
+# 1. 创建路由（可被 web/api/main.py 统一挂载，也可在本文件单独运行调试）
+import_router = APIRouter(
+    tags=["导入API"]
 )
 
-# 2. 跨域
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # 允许的源
-    allow_credentials=True,  # 允许携带cookie
-    allow_methods=["*"],  # 允许的请求方法
-    allow_headers=["*"],  # 允许的请求头
-)
-
-# 3. 静态页面路由：返回文件导入前端页面
+# 2. 静态页面路由：返回文件导入前端页面
 # 访问地址：http://localhost:8000/import.html
-@app.get("/import.html")  # 对外访问地址
+@import_router.get("/import.html")  # 对外访问地址
 async def get_import_page():
     # 拼接HTML文件绝对路径
     current_dir_parent_path = Path(__file__).absolute().parent.parent
@@ -88,13 +85,13 @@ def run_graph_task(task_id: str, file_dir: str, import_file_path: str):
     except Exception as e:
         # 5. 捕获全流程异常，更新任务全局状态为：失败，并记录错误日志（含堆栈）
         update_task_status(task_id, "failed")
-        print(f"[{task_id}] LangGraph全流程执行失败，异常信息：{str(e)}", exc_info=True)
+        print(f"[{task_id}] LangGraph全流程执行失败，异常信息：{str(e)}")
 
 
 # 5. 核心接口：文件上传接口
 # 支持多文件上传，核心流程：接收文件 → 本地保存 → MinIO上传 → 启动后台任务
 # 访问地址：http://localhost:8000/upload （POST请求，form-data格式传参）
-@app.post("/upload", summary="文件上传接口", description="支持多文件批量上传，自动触发知识库导入全流程")
+@import_router.post("/upload", summary="文件上传接口", description="支持多文件批量上传，自动触发知识库导入全流程")
 async def upload_files(background_tasks: BackgroundTasks, files: List[UploadFile] = File(...)):
     """
     文件上传核心接口
@@ -109,7 +106,7 @@ async def upload_files(background_tasks: BackgroundTasks, files: List[UploadFile
     :return: 包含上传结果和所有任务ID的JSON响应
     """
     # 1. 构建本地存储根目录：项目根目录/doc/YYYYMMDD（按日期分层，方便管理）
-    data_based_root_dir = os.getenv("DATA_BASED_ROOT_DIR")
+    data_based_root_dir = os.getenv("DATA_BASED_ROOT_DIR", "./doc")
     data_dir = os.path.join(data_based_root_dir, datetime.now().strftime("%Y%m%d"))
     # 初始化任务ID列表，用于返回给前端（一个文件对应一个TaskID）
     task_ids = []
@@ -155,7 +152,7 @@ async def upload_files(background_tasks: BackgroundTasks, files: List[UploadFile
             print(f"[{task_id}] 文件已成功上传至MinIO，桶名：{minio_bucket_name}，对象名：{minio_object_name}")
         except Exception as e:
             # MinIO上传失败，记录警告日志（不中断后续流程，本地文件仍可继续处理）
-            print(f"[{task_id}] 文件上传MinIO失败，将继续执行本地处理流程，异常信息：{str(e)}", exc_info=True)
+            print(f"[{task_id}] 文件上传MinIO失败，将继续执行本地处理流程，异常信息：{str(e)}")
 
         # 7. 标记「文件上传」阶段为「已完成」，前端轮询可查
         add_done_task(task_id, "upload_file")
@@ -176,7 +173,7 @@ async def upload_files(background_tasks: BackgroundTasks, files: List[UploadFile
 # 6. 核心接口：任务状态查询接口
 # 前端轮询此接口获取单个任务的处理进度和状态
 # 访问地址：http://localhost:8000/status/{task_id} （GET请求）
-@app.get("/status/{task_id}", summary="任务状态查询", description="根据TaskID查询单个文件的处理进度和全局状态")
+@import_router.get("/status/{task_id}", summary="任务状态查询", description="根据TaskID查询单个文件的处理进度和全局状态")
 async def get_task_progress(task_id: str):
     """
     任务状态查询接口
@@ -201,4 +198,17 @@ async def get_task_progress(task_id: str):
 
 
 if __name__ == "__main__":
-    uvicorn.run(app=app,host="127.0.0.1",port=8000)
+    # 单独调试本文件时，临时拼装一个独立的 FastAPI 应用；正式运行请使用 web/api/main.py 统一入口
+    debug_app = FastAPI(
+        title="掌柜智库-导入API",
+        description="此文档是掌柜智库导入流程的API接口说明"
+    )
+    debug_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    debug_app.include_router(import_router)
+    uvicorn.run(app=debug_app, host="127.0.0.1", port=8000)

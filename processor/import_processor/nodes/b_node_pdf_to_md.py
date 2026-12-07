@@ -144,17 +144,77 @@ class NodePDFToMD(BaseNode):
                 return full_zip_url  #返回下载链接
 
 
+    DOWNLOAD_MAX_RETRIES = 2  # 每种模式的最大尝试次数
+    DOWNLOAD_CONNECT_TIMEOUT = 10  # 建连超时（秒）
+    DOWNLOAD_READ_TIMEOUT = 120  # 读取超时（秒）
+    DOWNLOAD_CHUNK_SIZE = 1024 * 1024  # 分块写入大小（1MB）
+
+    def _download_once(self, session: requests.Session, url: str, save_path: Path):
+        """单次下载，失败时抛异常"""
+        # stream=True 分块下载，避免大文件一次性读入内存
+        with session.get(
+                url,
+                headers={"User-Agent": "Mozilla/5.0", "Accept": "*/*"},
+                stream=True,
+                timeout=(self.DOWNLOAD_CONNECT_TIMEOUT, self.DOWNLOAD_READ_TIMEOUT),
+        ) as response:
+            if response.status_code != 200:
+                raise FileProcessingError(message=f"获得下载文件失败:{response.status_code}")
+            with open(save_path, "wb") as f:
+                for chunk in response.iter_content(chunk_size=self.DOWNLOAD_CHUNK_SIZE):
+                    if chunk:
+                        f.write(chunk)
+        # 校验下载的是有效 zip，防止拿到不完整/错误的响应体
+        if not zipfile.is_zipfile(save_path):
+            raise FileProcessingError(message="下载的文件不是有效的ZIP压缩包")
+
+    def _download_file(self, url: str, save_path: Path):
+        """
+        下载文件，网络/SSL 波动时自动重试
+
+        MinerU 的 CDN（cdn-mineru.openxlab.org.cn）在部分代理（如本机 Clash 7890）
+        下转发 TLS 会被中途断开，报 SSLEOFError；而直连正常。因此先直连
+        （trust_env=False 忽略系统代理），全部失败后再回退到系统代理，
+        以兼容必须走代理的网络环境。
+        """
+        modes = [(False, "直连"), (True, "系统代理")]
+        last_error = None
+        total_attempts = self.DOWNLOAD_MAX_RETRIES * len(modes)
+        attempt = 0
+        for trust_env, mode in modes:
+            session = requests.Session()
+            session.trust_env = trust_env
+            try:
+                for retry in range(1, self.DOWNLOAD_MAX_RETRIES + 1):
+                    attempt += 1
+                    try:
+                        self._download_once(session, url, save_path)
+                        return
+                    except (requests.exceptions.RequestException, OSError, FileProcessingError) as e:
+                        last_error = e
+                        if retry < self.DOWNLOAD_MAX_RETRIES:
+                            wait = min(2 ** retry, 10)  # 指数退避
+                            self.logger.warning(
+                                f"【下载重试】{mode}第 {retry}/{self.DOWNLOAD_MAX_RETRIES} 次失败：{e}，{wait} 秒后重试..."
+                            )
+                            time.sleep(wait)
+            finally:
+                session.close()
+
+        # 所有模式均失败，清理残留文件后再抛出异常
+        save_path.unlink(missing_ok=True)
+        raise FileProcessingError(
+            message=f"下载解析结果失败（共尝试 {attempt}/{total_attempts} 次，含直连和系统代理）：{url}",
+            cause=last_error,
+        )
+
     def _step_3_download_and_extract(self, zip_url:str, output_dir_obj:Path,pdf_stem:str):
 
         logging.info(f"_step_3_download_and_extract下载并解压改名")
 
         # 1.下载
-        response = requests.get(zip_url)
-        if response.status_code != 200:
-            raise FileProcessingError(message=f"获得下载文件失败:{response.text}")
         zip_save_path = output_dir_obj / f"{pdf_stem}_result.zip"
-        with open(zip_save_path,"wb") as f:
-            f.write(response.content)
+        self._download_file(zip_url, zip_save_path)
 
         # 2.创建目录
         extract_target_dir = output_dir_obj / pdf_stem
@@ -170,7 +230,9 @@ class NodePDFToMD(BaseNode):
         target_md_file = extract_target_dir / "full.md"
         self.logger.info(f"【MD重命名】开始将full.md文件进行重命名")
         new_md_path = target_md_file.with_name(f"{pdf_stem}.md")
-        target_md_file.rename(new_md_path)
+        # replace 而非 rename：Windows 上目标文件已存在时 rename 会报 WinError 183，
+        # 重复导入同一份文档时直接覆盖旧的 .md
+        target_md_file.replace(new_md_path)
         self.logger.info(f"【MD重命名】重命名成功，文件名：{pdf_stem}.md")
         return str(new_md_path.absolute()) #返回绝对路径
 

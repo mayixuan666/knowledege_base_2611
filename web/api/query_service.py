@@ -1,11 +1,18 @@
 """
 查询流程的接口定义
 """
+import sys
 import uuid
 from pathlib import Path
 
+# 直接用 `python web/api/query_service.py` 单独调试时，Python 不会自动把项目根目录加入
+# sys.path，导致下面的 `from processor...`/`from utils...` 绝对导入失败，这里显式补上。
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+if str(PROJECT_ROOT) not in sys.path:
+    sys.path.insert(0, str(PROJECT_ROOT))
+
 import uvicorn
-from fastapi import FastAPI, HTTPException, BackgroundTasks, Request
+from fastapi import FastAPI, HTTPException, BackgroundTasks, Request, APIRouter
 from pydantic import BaseModel, Field
 from starlette.middleware.cors import CORSMiddleware
 from starlette.responses import FileResponse, StreamingResponse
@@ -16,23 +23,13 @@ from utils.sse_utils import create_sse_queue, SSEEvent, push_to_session, sse_gen
 from utils.task_utils import update_task_status, TASK_STATUS_PROCESSING, get_task_result, TASK_STATUS_COMPLETED, \
     TASK_STATUS_FAILED
 # from tool.logger import logger
-# 1. 创建应用
-app = FastAPI(
-    title="掌柜智库-查询API",
-    description="此文档是掌柜智库查询流程的API接口说明"
+# 1. 创建路由（可被 web/api/main.py 统一挂载，也可在本文件单独运行调试）
+query_router = APIRouter(
+    tags=["查询API"]
 )
 
-# 2. 跨域
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],  # 允许的源
-    allow_credentials=True,  # 允许携带cookie
-    allow_methods=["*"],  # 允许的请求方法
-    allow_headers=["*"],  # 允许的请求头
-)
-
-# 3. 静态页面路由
-@app.get("/chat.html")  # 对外访问地址
+# 2. 静态页面路由
+@query_router.get("/chat.html")  # 对外访问地址
 async def chat():
     current_dir_parent_path = Path(__file__).absolute().parent.parent
     html_path = current_dir_parent_path / "page" / "chat.html"
@@ -46,7 +43,7 @@ class QueryRequest(BaseModel):
     session_id: str = Field(None, description="会话ID")
     is_stream: bool = Field(False, description="是否流式返回")
 
-@app.post("/query")
+@query_router.post("/query")
 async def query(background_tasks: BackgroundTasks, request: QueryRequest):
     """
     1 解析参数
@@ -116,7 +113,7 @@ def run_query_graph(session_id: str, user_query: str, is_stream: bool = True):
 
 
 
-@app.get("/stream/{session_id}")
+@query_router.get("/stream/{session_id}")
 async def stream(session_id: str, request: Request):
 
     print("调用流式/stream...")
@@ -133,7 +130,7 @@ async def stream(session_id: str, request: Request):
         }
     )
 
-@app.delete("/history/{session_id}")
+@query_router.delete("/history/{session_id}")
 async def clear_chat_history(session_id: str):
     """
     清空指定会话的历史记录
@@ -141,7 +138,7 @@ async def clear_chat_history(session_id: str):
     count = clear_history(session_id)
     return {"message": "历史会话已清空", "deleted_count": count}
 
-@app.get("/history/{session_id}")
+@query_router.get("/history/{session_id}")
 async def history(session_id: str, limit: int = 50):
     """
     查询当前会话历史记录
@@ -165,7 +162,7 @@ async def history(session_id: str, limit: int = 50):
 
 
 # 证明服务器启动即可
-@app.get("/health")
+@query_router.get("/health")
 async def health():
     """
     检查服务是否正常
@@ -173,4 +170,17 @@ async def health():
     return {"ok": True}
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8001)
+    # 单独调试本文件时，临时拼装一个独立的 FastAPI 应用；正式运行请使用 web/api/main.py 统一入口
+    debug_app = FastAPI(
+        title="掌柜智库-查询API",
+        description="此文档是掌柜智库查询流程的API接口说明"
+    )
+    debug_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=["*"],
+        allow_credentials=True,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    debug_app.include_router(query_router)
+    uvicorn.run(debug_app, host="127.0.0.1", port=8001)

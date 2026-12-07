@@ -25,7 +25,7 @@ try:
     }
     minio_client.set_bucket_policy(minio_config.bucket_name, json.dumps(policy))
 except Exception as e:
-    print("Minio init failed:{e}")
+    print(f"Minio init failed: {type(e).__name__}: {e}")
     minio_client = None
 
 def get_minio_client():
